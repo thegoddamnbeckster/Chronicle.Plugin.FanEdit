@@ -38,6 +38,7 @@
   <ItemGroup>
     <!-- Exclude test files from the main assembly -->
     <Compile Remove="tests/**/*.cs" />
+    <Compile Remove="tools/**/*.cs" />
   </ItemGroup>
   <ItemGroup>
     <None Update="manifest.json">
