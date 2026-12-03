@@ -9,14 +9,14 @@ namespace BrowserCheckProbe;
 /// Usage: BrowserCheckProbe.exe &lt;result-file&gt;
 /// 1. Shows a window on fanedit.org's login page so a person can complete the human check and sign in.
 /// 2. When the WordPress login cookie appears, hides the window and makes ONE page request from inside the same browser.
-/// 3. If that request is answered with the human check again, shows the window again and waits for the person.
+/// 3. If that page is answered with the human check again, shows the window again and waits for the person.
 /// Writes a small JSON report to the result file. The report never contains the person's credentials or cookies.
 /// </summary>
 internal static class Program
 {
     private const string Home      = "https://www.fanedit.org/";
     private const string LoginUrl  = "https://www.fanedit.org/wp-login.php";
-    private const string ProbeUrl  = "https://www.fanedit.org/?s=star+wars";
+    private const string ProbeUrl  = "https://fanedit.org/fanedit-search/tag/originalmovietitle/star-wars/?criteria=2";   // a search the plugin itself makes
     private const string WindowTitle = "fanedit.org - complete the check and sign in. This window closes by itself.";
 
     [STAThread]
@@ -31,13 +31,19 @@ internal static class Program
 
     private sealed class ProbeForm : Form
     {
+        private const int MaxProbes = 3;
+        private static readonly TimeSpan PersonLimit = TimeSpan.FromMinutes(10);
+        private static readonly TimeSpan ProbeLimit = TimeSpan.FromSeconds(30);
+
         private readonly WebView2 _web = new() { Dock = DockStyle.Fill };
         private readonly string _resultPath;
         private readonly System.Windows.Forms.Timer _poll = new() { Interval = 1500 };
         private readonly DateTime _started = DateTime.UtcNow;
         private readonly List<string> _events = [];
-        private bool _loggedIn, _probing, _finished;
-        private int _challengeShownCount;
+        private bool _ticking, _pageLoaded, _finished, _closing, _checkShowing;
+        private DateTime? _probeSentUtc;
+        private int _probes, _timesCheckShown, _lastStatus;
+        private string _lastPage = "";
         public int ExitCode { get; private set; } = 1;
 
         public ProbeForm(string resultPath)
@@ -46,10 +52,13 @@ internal static class Program
             Text = WindowTitle;
             Width = 900; Height = 760;
             StartPosition = FormStartPosition.CenterScreen;
+            TopMost = true;
             Controls.Add(_web);
             Load += async (_, _) => await StartAsync();
-            FormClosing += (_, e) =>
+            Shown += (_, _) => Activate();
+            FormClosing += (_, _) =>
             {
+                _closing = true;
                 if (!_finished) Finish("window-closed-before-verification", 2);
             };
             _poll.Tick += async (_, _) => await TickAsync();
@@ -59,15 +68,38 @@ internal static class Program
 
         private async Task StartAsync()
         {
-            var profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "Chronicle.FanEdit.Browser", "profile");
-            var env = await CoreWebView2Environment.CreateAsync(userDataFolder: profile);
-            await _web.EnsureCoreWebView2Async(env);
-            _web.CoreWebView2.WebMessageReceived += (_, e) => OnMessage(e.TryGetWebMessageAsString());
-            Note("browser ready; opening the login page");
-            _web.CoreWebView2.Navigate(LoginUrl);
-            _poll.Start();
+            try
+            {
+                var profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Chronicle.FanEdit.Browser", "profile");
+                var env = await CoreWebView2Environment.CreateAsync(userDataFolder: profile);
+                await _web.EnsureCoreWebView2Async(env);
+                var core = _web.CoreWebView2;
+                core.NavigationStarting += (_, e) =>
+                {
+                    _pageLoaded = false;
+                    if (!IsSite(e.Uri)) { e.Cancel = true; Note("blocked a navigation away from fanedit.org"); }
+                };
+                core.NavigationCompleted += (_, e) =>
+                {
+                    _pageLoaded = true;
+                    _lastStatus = e.HttpStatusCode;
+                    Note($"page loaded (http {e.HttpStatusCode})");
+                };
+                core.NewWindowRequested += (_, e) => e.Handled = true;
+                core.ProcessFailed += (_, e) => Finish("browser-crashed: " + e.ProcessFailedKind, 5);
+                Note("browser ready (WebView2 " + core.Environment.BrowserVersionString + "); opening the login page");
+                core.Navigate(LoginUrl);
+                _poll.Start();
+            }
+            catch (WebView2RuntimeNotFoundException) { Finish("no-webview2", 4); }
+            catch (Exception ex) { Finish("browser-failed-to-start: " + ex.GetType().Name + ": " + ex.Message, 4); }
         }
+
+        private static bool IsSite(string url) =>
+            Uri.TryCreate(url, UriKind.Absolute, out var u) && u.Scheme == Uri.UriSchemeHttps
+            && (u.Host.Equals("www.fanedit.org", StringComparison.OrdinalIgnoreCase)
+                || u.Host.Equals("fanedit.org", StringComparison.OrdinalIgnoreCase));
 
         private async Task<string> TitleAsync()
         {
@@ -83,61 +115,103 @@ internal static class Program
 
         private async Task TickAsync()
         {
-            if (_finished || _probing) return;
-            if (DateTime.UtcNow - _started > TimeSpan.FromMinutes(10)) { Finish("timed-out-waiting-for-the-person", 3); return; }
+            if (_finished || _ticking) return;
+            if (_probeSentUtc is { } sent)
+            {
+                if (DateTime.UtcNow - sent > ProbeLimit) { Finish("probe-got-no-answer", 6); return; }
+                if (!_pageLoaded) return;
+                _ticking = true;
+                try { await ReadProbeAsync(); }
+                catch (Exception ex) { Finish("probe-failed: " + ex.GetType().Name, 6); }
+                finally { _ticking = false; }
+                return;
+            }
+            if (DateTime.UtcNow - _started > PersonLimit)
+            {
+                _ticking = true;
+                await CaptureCheckAsync();
+                Finish("timed-out-waiting-for-the-person", 3);
+                return;
+            }
+            if (!_pageLoaded) return;
+
+            _ticking = true;
             try
             {
                 var title = await TitleAsync();
-                var challenge = title.Contains("Just a moment", StringComparison.OrdinalIgnoreCase);
-                if (challenge && _challengeShownCount == 0) Note("the human check is showing");
-                if (challenge) _challengeShownCount = Math.Max(_challengeShownCount, 1);
+                var check = title.Contains("Just a moment", StringComparison.OrdinalIgnoreCase);
+                var signedIn = await HasLoginCookieAsync();
+                var page = $"title='{title}' check={check} signedIn={signedIn}";
+                if (page != _lastPage) { Note(page); _lastPage = page; }
+                if (check && !_checkShowing) _timesCheckShown++;
+                _checkShowing = check;
 
-                if (!_loggedIn && await HasLoginCookieAsync())
+                if (check)
                 {
-                    _loggedIn = true;
-                    Note("signed in; hiding the window and making one request from the hidden browser");
-                    Hide();
-                    _probing = true;
-                    _web.CoreWebView2.Navigate(Home);                       // a page of the site, so the request below is same-origin
-                    await Task.Delay(2500);
-                    await ProbeAsync();
+                    if (!Visible) { Note("the check is showing; showing the window"); Show(); Activate(); }
+                    return;
                 }
+                if (!signedIn || !_pageLoaded) return;
+
+                Note("signed in and no check showing; hiding the window");
+                Hide();
+                StartProbe();
             }
             catch (Exception ex)
             {
                 Note("poll error: " + ex.GetType().Name);
             }
+            finally { _ticking = false; }
         }
 
-        private async Task ProbeAsync()
+        /// <summary>Saves a picture of the check page if the run ends while it is showing, so "never completed" can be told apart
+        /// from "nobody clicked". Only the check page is captured, never a page with a form the person typed into.</summary>
+        private async Task CaptureCheckAsync()
         {
-            // One request, made by the page itself with the browser's own cookies. The answer comes back through postMessage
-            // because ExecuteScriptAsync does not wait for a promise.
-            var script = "fetch('" + ProbeUrl + "',{credentials:'include'}).then(async r=>{const t=await r.text();" +
-                         "window.chrome.webview.postMessage(JSON.stringify({status:r.status,length:t.length," +
-                         "title:((t.match(/<title>([\\s\\S]*?)<\\/title>/i)||[])[1]||'').trim().slice(0,80)," +
-                         "challenge:/Just a moment|challenge-platform/i.test(t)," +
-                         "resultsFound:/class=\"[^\"]*(post|entry|result)/i.test(t)}));})" +
-                         ".catch(e=>window.chrome.webview.postMessage(JSON.stringify({error:String(e)})));";
-            await _web.CoreWebView2.ExecuteScriptAsync(script);
-        }
-
-        private void OnMessage(string json)
-        {
-            if (_finished) return;
-            using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-            if (root.TryGetProperty("challenge", out var ch) && ch.GetBoolean())
+            if (!_checkShowing || _web.CoreWebView2 is null || !Visible) return;
+            try
             {
-                Note("the hidden request was answered with the human check; showing the window again");
-                _challengeShownCount++;
-                _probing = false; _loggedIn = false;
-                Show(); Activate();
-                _web.CoreWebView2.Navigate(Home);
-                return;
+                var shot = Path.ChangeExtension(_resultPath, ".png");
+                await using var file = File.Create(shot);
+                await _web.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, file);
+                Note("saved a picture of the check: " + shot);
             }
-            Note("probe answered: " + json);
-            Finish("ok", 0, json);
+            catch (Exception ex) { Note("could not save a picture: " + ex.GetType().Name); }
+        }
+
+        // One page of the site, loaded by the hidden browser itself with its own cookies, as a helper would load it.
+        private void StartProbe()
+        {
+            _probes++;
+            _probeSentUtc = DateTime.UtcNow;
+            _pageLoaded = false;
+            Note("loading one search page in the hidden browser");
+            _web.CoreWebView2.Navigate(ProbeUrl);
+        }
+
+        private async Task ReadProbeAsync()
+        {
+            var title = await TitleAsync();
+            var check = title.Contains("Just a moment", StringComparison.OrdinalIgnoreCase);
+            var raw = await _web.CoreWebView2.ExecuteScriptAsync(
+                "({length:document.documentElement.outerHTML.length," +
+                "listings:document.querySelectorAll('[class*=jrListingTitle],[class*=jrListing] a').length})");
+            using var doc = JsonDocument.Parse(raw);
+            var json = JsonSerializer.Serialize(new
+            {
+                status = _lastStatus, title, challenge = check,
+                length = doc.RootElement.GetProperty("length").GetInt32(),
+                listings = doc.RootElement.GetProperty("listings").GetInt32(),
+            });
+            _probeSentUtc = null;
+            Note("hidden page answered: " + json);
+            if (check)
+            {
+                if (_probes >= MaxProbes) { Finish("hidden-requests-keep-meeting-the-check", 7, json); return; }
+                return;                                   // the next tick sees the check and shows the window
+            }
+            if (_lastStatus is >= 200 and < 300) Finish("ok", 0, json);
+            else Finish("probe-failed", 6, json);
         }
 
         private void Finish(string outcome, int code, string? probeJson = null)
@@ -149,11 +223,11 @@ internal static class Program
             {
                 outcome,
                 probe = probeJson is null ? (JsonElement?)null : JsonSerializer.Deserialize<JsonElement>(probeJson),
-                timesTheCheckWasShown = _challengeShownCount,
+                timesTheCheckWasShown = _timesCheckShown,
                 events = _events,
             };
             File.WriteAllText(_resultPath, JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
-            Close();
+            if (!_closing) BeginInvoke(Close);
         }
     }
 }

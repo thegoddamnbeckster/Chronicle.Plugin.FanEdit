@@ -115,7 +115,9 @@ host tells the plugin that a call belongs to a manually started task (see 12).
 
 ## 12. Open questions
 
-1. Does Cloudflare accept the check in WebView2 for a real person, and accept a request from the hidden browser afterwards? (The probe answers it.)
+1. Answered 2026-12-03: yes. A person passed the check and signed in inside WebView2, and a later run on the same profile loaded a search page
+   from the hidden window (HTTP 200, no check). Still unknown: how long that pass lasts. A `fetch` from inside the page failed (fanedit.org uses
+   more than one host name), so the helper should load pages by navigating.
 2. How does a plugin learn that a call comes from a manually started task? The host's task run and `run_confirmation` flow may already carry it.
 3. Does the plugin loader allow an executable and its WebView2 files inside the plugin folder, and does uninstalling remove them?
 4. The site's terms on automated requests from a verified browser: the owner's call, with a pointer on the setting.
