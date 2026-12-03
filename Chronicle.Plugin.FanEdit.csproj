@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <Version>1.2.1</Version>
+    <Version>1.3.0</Version>
     <TargetFramework>net9.0</TargetFramework>
     <AssemblyName>Chronicle.Plugin.FanEdit</AssemblyName>
     <RootNamespace>Chronicle.Plugin.FanEdit</RootNamespace>
@@ -39,10 +39,16 @@
     <!-- Exclude test files from the main assembly -->
     <Compile Remove="tests/**/*.cs" />
     <Compile Remove="tools/**/*.cs" />
+    <Compile Remove="helper/**/*.cs" />
   </ItemGroup>
   <ItemGroup>
     <None Update="manifest.json">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </None>
   </ItemGroup>
+  <!-- The browser helper is its own program (it needs Windows Forms and WebView2); it ships in the "browser" folder beside the plugin. -->
+  <Target Name="BuildBrowserHelper" AfterTargets="Build" Condition="'$(OS)' == 'Windows_NT'">
+    <MSBuild Projects="helper/Chronicle.Plugin.FanEdit.Browser.csproj" Targets="Restore" Properties="Configuration=$(Configuration);HelperRestore=true" />
+    <MSBuild Projects="helper/Chronicle.Plugin.FanEdit.Browser.csproj" Targets="Build" Properties="Configuration=$(Configuration);OutDir=$(TargetDir)browser/" />
+  </Target>
 </Project>

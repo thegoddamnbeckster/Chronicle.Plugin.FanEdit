@@ -12,7 +12,7 @@ namespace Chronicle.Plugin.FanEdit;
 /// IMetadataProvider implementation for fanedit.org (IFDB).
 /// Supports media type "fanedits" only.
 /// </summary>
-public sealed class FanEditMetadataProvider : IMetadataProvider
+public sealed class FanEditMetadataProvider : IMetadataProvider, IDisposable
 {
     private const string BaseUrl        = "https://fanedit.org";
     private const string SearchBase    = "https://fanedit.org/fanedit-search/tag/originalmovietitle";
@@ -31,6 +31,14 @@ public sealed class FanEditMetadataProvider : IMetadataProvider
     private FanEditAuthService? _auth;
     private FanEditScraper?     _scraper;
     private HttpClient?         _http;
+    private HttpClient?         _imageHttp;
+
+    // Browser sign-in (off unless the owner switches it on). When on, pages come from the helper and _auth is not used.
+    private bool                _browserMode;
+    private string?             _helperDll;
+    private string              _browserFolder = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Chronicle.FanEdit.Browser");
+    private string SignedInMarker => Path.Combine(_browserFolder, "signed-in");
 
     // ── Identity ──────────────────────────────────────────────────────────
     public string PluginId => "chronicle.plugin.fanedit";
@@ -74,6 +82,18 @@ public sealed class FanEditMetadataProvider : IMetadataProvider
             },
             new SettingDefinition
             {
+                Key          = "browser_sign_in",
+                Label        = "Sign in through a browser window",
+                Description  = "For when fanedit.org asks for a human check. A browser window opens on the computer running Chronicle with your " +
+                               "login filled in; you pass the check and press Log In, and the window hides while Chronicle reads. It comes back " +
+                               "only if the site asks again. Works only when Chronicle runs in your Windows desktop session, and only for " +
+                               "work you start yourself (a FanEdit task, or Refresh on an item). Check that the site's terms allow your use.",
+                Type         = SettingType.Boolean,
+                Required     = false,
+                DefaultValue = "false",
+            },
+            new SettingDefinition
+            {
                 Key          = "request_delay_ms",
                 Label        = "Request Delay (ms)",
                 Description  = "Minimum delay between requests. Floor: 1000 ms. Be kind to the server.",
@@ -109,6 +129,13 @@ public sealed class FanEditMetadataProvider : IMetadataProvider
     }
 
     // ── Lifecycle ─────────────────────────────────────────────────────────
+    /// <summary>Called by the host when the plugin is taken out: ends a running browser helper, which holds files in the plugin's folder.</summary>
+    public void Dispose()
+    {
+        _http?.Dispose();
+        _imageHttp?.Dispose();
+    }
+
     public void Configure(IReadOnlyDictionary<string, string> settings)
     {
         _username = settings.GetValueOrDefault("username");
@@ -120,6 +147,29 @@ public sealed class FanEditMetadataProvider : IMetadataProvider
 
         _limiter = new FanEditRateLimiter(delayMs);
         _scraper = new FanEditScraper();
+
+        _http?.Dispose();                       // ends a browser helper still running under the old settings
+        _imageHttp?.Dispose();
+        _imageHttp = null;
+        _auth      = null;
+        _browserMode = settings.TryGetValue("browser_sign_in", out var b) && bool.TryParse(b, out var on) && on;
+        if (_browserMode)
+        {
+            _helperDll = settings.TryGetValue(IPluginTask.DataDirectorySettingsKey, out var data) && Path.GetDirectoryName(data) is { } folder
+                ? Path.Combine(folder, "browser", "Chronicle.Plugin.FanEdit.Browser.dll")
+                : null;
+            var helper  = _helperDll;
+            var profile = Path.Combine(_browserFolder, "profile");
+            var session = new FanEditBrowserSession(
+                () => FanEditBrowserSession.StartHelper(helper ?? "", profile),
+                _username ?? "", _password ?? "", MarkSignedIn);
+            // A person may be at the window for minutes, so this client sets no deadline of its own: the host's call deadline and the
+            // session's own silence limits end a stuck call.
+            _http      = new HttpClient(new FanEditBrowserHandler(session)) { Timeout = Timeout.InfiniteTimeSpan };
+            _imageHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            _imageHttp.DefaultRequestHeaders.Add("User-Agent", ua);
+            return;
+        }
 
         var cookies = new CookieContainer();
         var handler = new HttpClientHandler { CookieContainer = cookies, AllowAutoRedirect = true };
@@ -247,9 +297,10 @@ public sealed class FanEditMetadataProvider : IMetadataProvider
     /// bounded retry, honoring Retry-After when the server sends one, otherwise falling back
     /// to the documented request_delay_ms * 3 formula.
     /// </summary>
-    private async Task<HttpResponseMessage> GetWithRateLimitAsync(string url, CancellationToken ct)
+    private async Task<HttpResponseMessage> GetWithRateLimitAsync(string url, CancellationToken ct, HttpClient? client = null)
     {
-        var resp = await _http!.GetAsync(url, ct);
+        client ??= _http!;
+        var resp = await client.GetAsync(url, ct);
 
         if (resp.StatusCode != HttpStatusCode.TooManyRequests &&
             resp.StatusCode != HttpStatusCode.ServiceUnavailable)
@@ -266,7 +317,7 @@ public sealed class FanEditMetadataProvider : IMetadataProvider
         var asked = resp.Headers.RetryAfter?.Delta ?? wait;
         resp.Dispose();
         await Task.Delay(wait, ct);
-        var again = await _http.GetAsync(url, ct);
+        var again = await client.GetAsync(url, ct);
         if (again.StatusCode != HttpStatusCode.TooManyRequests && again.StatusCode != HttpStatusCode.ServiceUnavailable)
             return again;
 
@@ -417,13 +468,21 @@ public sealed class FanEditMetadataProvider : IMetadataProvider
             !(uri.Host.Equals("fanedit.org", StringComparison.OrdinalIgnoreCase) || uri.Host.EndsWith(".fanedit.org", StringComparison.OrdinalIgnoreCase)))
             throw new ArgumentException("This plugin fetches images only from fanedit.org.");
         await _limiter!.ThrottleAsync(ct);
-        var resp = await GetWithRateLimitAsync(url, ct);
+        var resp = await GetWithRateLimitAsync(url, ct, _imageHttp ?? _http);
         resp.EnsureSuccessStatusCode();
         return await resp.Content.ReadAsByteArrayAsync(ct);
     }
 
     public async Task<bool> HealthCheckAsync(CancellationToken ct = default)
     {
+        if (_browserMode)
+        {
+            // Never opens a window: it reports whether one could be used, and whether sign-in has ever succeeded here.
+            if (FanEditBrowserSession.WhyUnavailable(_helperDll) is { } why) throw new InvalidOperationException(why);
+            if (!File.Exists(SignedInMarker))
+                throw new InvalidOperationException("Not signed in yet. Run a FanEdit task or Refresh a fan edit, then complete the check in the window.");
+            return true;
+        }
         if (_auth is null || _username is null || _password is null) return false;
         try { return await _auth.EnsureSessionAsync(_username, _password, ct); }
         catch { return false; }
@@ -448,8 +507,22 @@ public sealed class FanEditMetadataProvider : IMetadataProvider
               "for an hour and then tries once more."
             : credentialsMessage);
 
+    private void MarkSignedIn()
+    {
+        try
+        {
+            Directory.CreateDirectory(_browserFolder);
+            File.WriteAllText(SignedInMarker, DateTime.UtcNow.ToString("O"));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _log.Debug(ex, "FanEdit: could not note the successful sign-in");
+        }
+    }
+
     private async Task EnsureSessionAsync(CancellationToken ct)
     {
+        if (_browserMode) return;               // the browser helper signs in when it loads a page
         if (!_auth!.IsSessionEstablished)
         {
             var ok = await _auth.EnsureSessionAsync(_username!, _password!, ct);

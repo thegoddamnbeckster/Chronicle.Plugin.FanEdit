@@ -1,6 +1,13 @@
 # FanEdit: sign-in through a real browser window, with the human check done by the person
 
-Status: design, not built. The only code so far is the feasibility probe in `tools/BrowserCheckProbe` (not shipped).
+Status: built in 1.3.0 (2026-12-03). Where the build differs from the text below:
+- The existing scraping code was kept: an `HttpMessageHandler` (`FanEditBrowserHandler`) stands in for `IPageFetcher`.
+- The helper (`helper/`) loads pages by navigating, and is run as `dotnet <dll>` so every file it executes is a DLL that Chronicle's
+  plugin file check covers.
+- The login form is filled in; the helper never presses Log In.
+- "Work a person started" is `PluginCallContext.IsPersonStarted` (Chronicle 0.20.102), and a declined window throws
+  `PluginRunStoppedException`.
+- The browser profile in `%LOCALAPPDATA%` is not removed when the plugin is uninstalled.
 Date: 2026-11-25. Plugin: `chronicle.plugin.fanedit`.
 
 ## 1. Problem

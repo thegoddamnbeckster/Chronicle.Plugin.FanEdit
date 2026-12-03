@@ -145,6 +145,25 @@ HealthCheckAsync → POST login → got session cookie? → true : false
 
 ---
 
+## Signing in through a browser window
+
+fanedit.org's login page can ask for a human check that a program cannot answer, and must not try to. Switch on
+**Sign in through a browser window** in the plugin's settings (off by default) and then run a FanEdit task, or Refresh a fan edit:
+
+1. A window opens on the computer running Chronicle, with your username and password filled into fanedit.org's own form.
+2. You pass the check and press **Log In**. The window hides and Chronicle reads the pages it needs, one a second.
+3. It comes back only if the site asks again. Closing it ends the run; nothing is marked as failed.
+
+The Add Media search box leaves FanEdit out while this is on: it searches as you type and waits only a couple of seconds. Use a
+FanEdit task, Refresh or Fix Match instead.
+
+It needs Windows, the Microsoft WebView2 and .NET 9 desktop runtimes, and Chronicle running in your desktop session (not as a
+service or in Docker). It never opens for scheduled or background work. The sign-in is kept in
+`%LOCALAPPDATA%\Chronicle.FanEdit.Browser`; delete that folder to sign out (removing the plugin leaves it behind). Whether the
+site's terms allow this use is yours to check.
+
+---
+
 ## Rate Limiting Strategy
 
 fanedit.org is a small community site. It is not designed to serve automated traffic.
@@ -354,6 +373,7 @@ Extraction priority (highest to lowest confidence):
 |---|---|---|---|---|---|
 | `username` | fanedit.org Username | Text | Yes | – | Registered fanedit.org account username |
 | `password` | fanedit.org Password | Password | Yes | – | Stored encrypted; never logged |
+| `browser_sign_in` | Sign in through a browser window | Boolean | No | `false` | See [above](#signing-in-through-a-browser-window) |
 | `request_delay_ms` | Request Delay (ms) | Number | No | `1000` | Floor: 1000. Be kind to the server. |
 | `user_agent` | User-Agent String | Text | No | See below | Override HTTP User-Agent |
 
